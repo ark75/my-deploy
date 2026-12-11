@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Launch / control plex-host status lights (Happ proxy reachability + worker bridge online).
+# Embedded Happ watchdog restarts GUI Happ when cursor.com via 127.0.0.1:10809 fails.
+set -euo pipefail
+
+SCRIPT="${STATUS_LIGHTS_SCRIPT:-$HOME/.local/share/status-lights/status_lights.py}"
+PIDFILE="${XDG_RUNTIME_DIR:-/tmp}/status-lights.pid"
+
+cmd="${1:-start}"
+shift || true
+
+running_pids() {
+  pgrep -u "$(id -u)" -f '/status_lights\.py( |$)' || true
+}
+
+case "$cmd" in
+  start)
+    existing="$(running_pids)"
+    if [[ -n "$existing" ]]; then
+      echo "already running (pid $(echo "$existing" | tr '\n' ' '))"
+      exit 0
+    fi
+    nohup python3 "$SCRIPT" "$@" >/tmp/status-lights.log 2>&1 &
+    echo $! >"$PIDFILE"
+    # Give GTK a moment; report failure if it dies immediately.
+    sleep 0.4
+    if ! kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+      echo "failed to start; see /tmp/status-lights.log" >&2
+      exit 1
+    fi
+    echo "started pid $(cat "$PIDFILE")"
+    ;;
+  stop)
+    pids="$(running_pids)"
+    if [[ -z "$pids" ]]; then
+      echo "not running"
+      rm -f "$PIDFILE"
+      exit 0
+    fi
+    # shellcheck disable=SC2086
+    kill $pids 2>/dev/null || true
+    sleep 0.3
+    leftover="$(running_pids)"
+    if [[ -n "$leftover" ]]; then
+      # shellcheck disable=SC2086
+      kill -9 $leftover 2>/dev/null || true
+    fi
+    rm -f "$PIDFILE"
+    echo "stopped $pids"
+    ;;
+  status|once)
+    python3 "$SCRIPT" --once
+    ;;
+  explain-restart)
+    python3 "$SCRIPT" --explain-restart
+    ;;
+  restart-happ)
+    python3 "$SCRIPT" --restart-happ-now
+    ;;
+  restart)
+    "$0" stop || true
+    sleep 0.2
+    "$0" start "$@"
+    ;;
+  *)
+    echo "usage: status-lights {start|stop|restart|status|once|explain-restart|restart-happ} [--click-through]"
+    exit 2
+    ;;
+esac
