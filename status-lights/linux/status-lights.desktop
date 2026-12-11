@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Status Lights
+Comment=Happ proxy+cursor.com lights; auto-restart Happ on disconnect
+Exec=status-lights start
+Terminal=false
+Type=Application
+Categories=Utility;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=8
