@@ -1,0 +1,13 @@
+# Runtime state written next to the script at %LOCALAPPDATA%\status-lights
+*.pid
+last-status.json
+window-position.json
+*.log
+
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local overrides (proxy host, paths)
+.env
+*.local.*
