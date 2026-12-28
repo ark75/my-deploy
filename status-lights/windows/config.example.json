@@ -3,5 +3,6 @@
   "proxy_port": 10809,
   "https_interval": 45,
   "worker_name": "",
+  "tickets_url": "https://tickets.mos.ru/widget/wv2/?eventId=96298&agentId=museum171_nonmos",
   "python": "C:\\Users\\<you>\\AppData\\Local\\Programs\\Python\\Python312\\python.exe"
 }
