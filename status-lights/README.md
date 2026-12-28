@@ -1,6 +1,6 @@
 # Status Lights
 
-Always-on-top desktop widget: proxy/Happ reachability + Cursor agent worker status.
+Always-on-top desktop widget: proxy/Happ reachability + Cursor agent worker status (Windows also: ticket-watch and meeting recording).
 
 | Tree | Host | Runtime path |
 |------|------|--------------|
@@ -26,11 +26,12 @@ Needs Python 3 + GTK 3 (`python3-gi`, `gir1.2-gtk-3.0`).
 
 ```bat
 mkdir "%LOCALAPPDATA%\status-lights"
-copy /Y status-lights\windows\* "%LOCALAPPDATA%\status-lights\"
+copy /Y status-lights\windows\*.* "%LOCALAPPDATA%\status-lights\"
+copy /Y status-lights\windows\autostart\status-lights.vbs "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\"
 "%LOCALAPPDATA%\status-lights\status-lights.cmd" start
 ```
 
-For silent logon autostart, copy `start-silent.vbs` into the user Startup folder (or a shortcut that runs it). Needs Python 3.12+ with tkinter.
+Windows adds a Tickets light and meeting record/stop controls; see [`windows/README.md`](windows/README.md) for lights, dependencies and the optional logon task. Needs Python 3.12 with tkinter.
 
 ## Proxy notes
 

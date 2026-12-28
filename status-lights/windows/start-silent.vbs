@@ -1,11 +1,8 @@
-Option Explicit
-Dim sh, fso, pyw, script, dir
+' Autostart status-lights (note-hp) — silent overlay, no console / no tray
 Set sh = CreateObject("WScript.Shell")
-Set fso = CreateObject("Scripting.FileSystemObject")
-dir = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%\status-lights")
-script = dir & "\status_lights.py"
-pyw = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\Python\Python312\pythonw.exe")
-If Not fso.FileExists(pyw) Then pyw = "pythonw"
-If fso.FileExists(script) Then
-  sh.Run """" & pyw & """ """ & script & """ ui", 0, False
+sh.CurrentDirectory = "C:\Users\User\AppData\Local\status-lights"
+pyw = "C:\Users\User\AppData\Local\Programs\Python\Python312\pythonw.exe"
+If CreateObject("Scripting.FileSystemObject").FileExists(pyw) = False Then
+  pyw = "C:\Users\User\AppData\Local\Programs\Python\Python312\python.exe"
 End If
+sh.Run """" & pyw & """ ""C:\Users\User\AppData\Local\status-lights\status_lights.py"" ui", 0, False
