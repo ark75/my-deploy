@@ -9,5 +9,6 @@ __pycache__/
 .venv/
 
 # Local overrides (proxy host, paths)
+config.json
 .env
 *.local.*

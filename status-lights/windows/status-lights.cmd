@@ -7,7 +7,8 @@ set "LOG=%TEMP%\status-lights.log"
 set "PYTHONW="
 set "PYTHON=python"
 
-if exist "%LocalAppData%\Programs\Python\Python312\pythonw.exe" set "PYTHONW=%LocalAppData%\Programs\Python\Python312\pythonw.exe"
+if defined STATUS_LIGHTS_PYTHONW if exist "%STATUS_LIGHTS_PYTHONW%" set "PYTHONW=%STATUS_LIGHTS_PYTHONW%"
+if not defined PYTHONW if exist "%LocalAppData%\Programs\Python\Python312\pythonw.exe" set "PYTHONW=%LocalAppData%\Programs\Python\Python312\pythonw.exe"
 if not defined PYTHONW if exist "%LocalAppData%\Programs\Python\Python311\pythonw.exe" set "PYTHONW=%LocalAppData%\Programs\Python\Python311\pythonw.exe"
 where pythonw >nul 2>&1
 if not defined PYTHONW if not errorlevel 1 for /f "delims=" %%P in ('where pythonw') do if not defined PYTHONW set "PYTHONW=%%P"

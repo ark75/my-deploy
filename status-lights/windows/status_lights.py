@@ -5,10 +5,13 @@ Desktop overlay (no tray, no taskbar). Autostarts via Scheduled Task /
 Startup VBS like a user-level service.
 
 Lights (polled every few seconds):
-  Proxy — TCP 192.168.0.54:10809 + HTTPS to cursor.com/api2 via that proxy
-  Agent — local cursor-agent worker for note-hp is running and usable
-          (.running/<pid> markers + proxy; never WMI — it hangs and stuck red)
+  Proxy — TCP 192.168.0.54:10809 every poll + HTTPS to cursor.com/api2 via that
+          proxy at most every HTTPS_INTERVAL_SEC
+  Agent — a local `agent worker start` process is running and usable
+          (.running/<pid> markers confirmed by command line; never WMI — it hangs)
   Tickets (Б) — ticket-watch heartbeat (tickets.mos.ru → Telegram)
+
+Settings: STATUS_LIGHTS_* env vars or config.json next to this script.
 
 Also: meeting record start/stop icon buttons + recording indicator
 (WASAPI loopback via meeting-recorder).
@@ -20,6 +23,7 @@ import argparse
 import ctypes
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -33,19 +37,58 @@ from pathlib import Path
 from typing import Optional
 
 # --- config ---
-PROXY_HOST = "192.168.0.54"
-PROXY_PORT = 10809
+# Precedence: STATUS_LIGHTS_* env var > config.json next to the script > default.
+INSTALL_DIR = Path(os.environ.get("LOCALAPPDATA", "")) / "status-lights"
+CONFIG_FILE = INSTALL_DIR / "config.json"
+
+
+def _load_config() -> dict:
+    try:
+        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+_CONFIG = _load_config()
+
+
+def _setting(key: str, default: str) -> str:
+    env = (os.environ.get(f"STATUS_LIGHTS_{key.upper()}") or "").strip()
+    if env:
+        return env
+    value = _CONFIG.get(key)
+    if value is not None and str(value).strip():
+        return str(value).strip()
+    return default
+
+
+def _float_setting(key: str, default: float, lo: float, hi: float) -> float:
+    try:
+        value = float(_setting(key, str(default)))
+    except ValueError:
+        value = default
+    return max(lo, min(hi, value))
+
+
+PROXY_HOST = _setting("proxy_host", "192.168.0.54")
+try:
+    PROXY_PORT = int(_setting("proxy_port", "10809"))
+except ValueError:
+    PROXY_PORT = 10809
 PROXY_URL = f"http://{PROXY_HOST}:{PROXY_PORT}"
 HTTPS_TARGETS = (
     "https://cursor.com/",
     "https://api2.cursor.sh/",
 )
-WORKER_NAME = "note-hp"
+# Empty = any `agent worker start` process counts; set to require `--name <WORKER_NAME>`.
+WORKER_NAME = _setting("worker_name", "")
 POLL_SECONDS = 3.0
 TCP_TIMEOUT = 2.0
 HTTPS_TIMEOUT = 5.0
+# HTTPS through the proxy is probed at most this often; TCP is checked every poll.
+HTTPS_INTERVAL_SEC = _float_setting("https_interval", 45.0, 30.0, 600.0)
 
-INSTALL_DIR = Path(os.environ.get("LOCALAPPDATA", "")) / "status-lights"
 PID_FILE = INSTALL_DIR / "status-lights.pid"
 STATE_FILE = INSTALL_DIR / "last-status.json"
 POS_FILE = INSTALL_DIR / "window-position.json"
@@ -59,8 +102,15 @@ MEETING_SHARED_ROOT_FILE = (
     Path(os.environ.get("LOCALAPPDATA", "")) / "meeting-recorder" / "shared-root.txt"
 )
 DEFAULT_MEETING_SHARED = Path(r"\\192.168.0.54\user\data\meetings")
+MEETING_STATE_FILE = Path(os.environ.get("LOCALAPPDATA", "")) / "meeting-recorder" / "current.json"
+POSTPROCESS_PID_NAME = "postprocess.pid"
 SPEAKERS_PY = Path(os.environ.get("LOCALAPPDATA", "")) / "meeting-speakers" / "speakers.py"
-PYTHON_EXE = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Python" / "Python312" / "python.exe"
+PYTHON_EXE = Path(
+    _setting(
+        "python",
+        str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Python" / "Python312" / "python.exe"),
+    )
+)
 STT_STALE_SEC = 12 * 60  # hide "running" if progress file not updated
 PIPELINE_STALE_SEC = 15 * 60
 STT_COLOR = "#f1c40f"
@@ -140,9 +190,11 @@ def https_via_proxy(url: str, timeout: float = HTTPS_TIMEOUT) -> tuple[bool, str
         return False, f"{url} {type(e).__name__}: {e}"
 
 
-def check_proxy() -> CheckResult:
-    if not tcp_ok(PROXY_HOST, PROXY_PORT):
-        return CheckResult(False, f"TCP {PROXY_HOST}:{PROXY_PORT} failed")
+_https_cache: dict = {"at": None, "result": None}
+_https_lock = threading.Lock()
+
+
+def _probe_https() -> CheckResult:
     last_err = "no HTTPS target tried"
     for url in HTTPS_TARGETS:
         ok, detail = https_via_proxy(url)
@@ -150,6 +202,23 @@ def check_proxy() -> CheckResult:
             return CheckResult(True, f"via {PROXY_URL} → {detail}")
         last_err = detail
     return CheckResult(False, f"proxy HTTPS failed: {last_err}")
+
+
+def check_proxy() -> CheckResult:
+    """TCP every call; HTTPS via the proxy at most once per HTTPS_INTERVAL_SEC."""
+    if not tcp_ok(PROXY_HOST, PROXY_PORT):
+        return CheckResult(False, f"TCP {PROXY_HOST}:{PROXY_PORT} failed")
+    with _https_lock:
+        now = time.monotonic()
+        at = _https_cache["at"]
+        if at is None or now - at >= HTTPS_INTERVAL_SEC:
+            result = _probe_https()
+            _https_cache["at"] = time.monotonic()
+            _https_cache["result"] = result
+            log(f"https check ok={result.ok} {result.detail}")
+            return result
+        cached: CheckResult = _https_cache["result"]
+    return CheckResult(cached.ok, f"{cached.detail} (https {now - at:.0f}s ago)")
 
 
 def process_alive(pid: int) -> bool:
@@ -176,16 +245,94 @@ def process_alive(pid: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
-def find_worker_pids(name: str = WORKER_NAME) -> list[int]:
-    """Find local cursor-agent worker PIDs without WMI.
+class _UNICODE_STRING(ctypes.Structure):
+    _fields_ = [
+        ("Length", wintypes.USHORT),
+        ("MaximumLength", wintypes.USHORT),
+        ("Buffer", ctypes.c_void_p),
+    ]
 
-    Get-CimInstance Win32_Process hangs on this machine and left the Agent
-    lamp stuck red while the worker was fine. Prefer filesystem markers that
-    cursor-agent writes under versions/*/.running/<pid>.
-    """
-    del name  # single personal worker on this box; markers are authoritative
+
+def process_cmdline(pid: int) -> Optional[str]:
+    """Command line of pid via NtQueryInformationProcess (no WMI); None if unreadable."""
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    kernel32 = ctypes.windll.kernel32
+    ntdll = ctypes.windll.ntdll
+    handle = kernel32.OpenProcess(0x1000, 0, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        size = wintypes.ULONG(0)
+        # ProcessCommandLineInformation = 60 (Windows 8.1+)
+        ntdll.NtQueryInformationProcess(handle, 60, None, 0, ctypes.byref(size))
+        if size.value == 0:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        status = ntdll.NtQueryInformationProcess(
+            handle, 60, buf, size.value, ctypes.byref(size)
+        )
+        if status != 0:
+            return None
+        us = _UNICODE_STRING.from_buffer(buf)
+        if not us.Buffer or not us.Length:
+            return ""
+        return ctypes.wstring_at(us.Buffer, us.Length // 2)
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def process_image_name(pid: int) -> str:
+    """Lower-case exe file name of pid ("" if unreadable)."""
+    if sys.platform != "win32" or pid <= 0:
+        return ""
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(0x1000, 0, int(pid))
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return ""
+        return Path(buf.value).name.lower()
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def is_status_lights_process(pid: int) -> bool:
+    """True only for python(w).exe running status_lights.py."""
+    if process_image_name(pid) not in ("python.exe", "pythonw.exe"):
+        return False
+    cmd = (process_cmdline(pid) or "").lower()
+    return "status_lights.py" in cmd
+
+
+def is_worker_cmdline(cmd: str) -> bool:
+    """`agent worker start ...` (optionally `--name WORKER_NAME`), not an interactive CLI."""
+    if not re.search(r"(^|\s)worker\s+start(\s|$)", cmd):
+        return False
+    if not WORKER_NAME:
+        return True
+    m = re.search(r"--name(?:=|\s+)\"?([^\s\"]+)", cmd)
+    return bool(m) and m.group(1) == WORKER_NAME
+
+
+def worker_name_of(cmd: str) -> str:
+    m = re.search(r"--name(?:=|\s+)\"?([^\s\"]+)", cmd or "")
+    return m.group(1) if m else "?"
+
+
+def _cursor_agent_dir() -> Path:
+    return Path(os.environ.get("LOCALAPPDATA", "")) / "cursor-agent"
+
+
+def _live_marker_pids() -> list[int]:
+    """Live PIDs from cursor-agent versions/*/.running/<pid> markers (CLI and workers)."""
     pids: list[int] = []
-    versions = Path(os.environ.get("LOCALAPPDATA", "")) / "cursor-agent" / "versions"
+    versions = _cursor_agent_dir() / "versions"
     try:
         if versions.is_dir():
             for running_dir in versions.glob("*/.running"):
@@ -195,18 +342,43 @@ def find_worker_pids(name: str = WORKER_NAME) -> list[int]:
                     if not marker.name.isdigit():
                         continue
                     pid = int(marker.name)
-                    if process_alive(pid):
+                    if pid not in pids and process_alive(pid):
                         pids.append(pid)
     except OSError as e:
-        log(f"find_worker_pids markers: {e}")
-    # Dedupe, keep stable order
-    seen: set[int] = set()
-    out: list[int] = []
-    for pid in pids:
-        if pid not in seen:
-            seen.add(pid)
-            out.append(pid)
-    return out
+        log(f"cursor-agent markers: {e}")
+    return pids
+
+
+def _worker_lock_pid() -> Optional[int]:
+    """PID written in cursor-agent/worker.lock, if any (the lock is often empty)."""
+    try:
+        text = (_cursor_agent_dir() / "worker.lock").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    m = re.search(r"\d+", text)
+    return int(m.group(0)) if m else None
+
+
+def find_worker_pids() -> tuple[list[int], list[int]]:
+    """(worker pids, other live cursor-agent pids) without WMI.
+
+    Get-CimInstance Win32_Process hangs on this machine, so candidates come from
+    the .running markers cursor-agent writes plus a PID in worker.lock; each is
+    confirmed by its command line (`worker start`).
+    """
+    candidates = _live_marker_pids()
+    lock_pid = _worker_lock_pid()
+    if lock_pid and lock_pid not in candidates and process_alive(lock_pid):
+        candidates.append(lock_pid)
+    workers: list[int] = []
+    others: list[int] = []
+    for pid in candidates:
+        cmd = process_cmdline(pid)
+        if cmd and is_worker_cmdline(cmd):
+            workers.append(pid)
+        else:
+            others.append(pid)
+    return workers, others
 
 
 def worker_has_proxy_tcp(pids: list[int]) -> bool:
@@ -236,55 +408,35 @@ def worker_has_proxy_tcp(pids: list[int]) -> bool:
     return False
 
 
-def worker_lock_present() -> bool:
-    lock = Path(os.environ.get("LOCALAPPDATA", "")) / "cursor-agent" / "worker.lock"
-    try:
-        return lock.exists()
-    except OSError:
-        return False
-
-
 def check_agent(proxy_ok: bool) -> CheckResult:
-    """Green when the local note-hp worker is running and usable.
+    """Green only when a real `agent worker start` process is alive and usable.
 
-    Usable = worker process found and (live proxy TCP OR Cursor-via-proxy OK).
-    Do not stay red during normal sessions when the process is up and proxy works.
-    Avoid WMI — it can hang and freeze the Agent lamp red despite a live worker.
+    Usable = Cursor via proxy OK, or the worker holds an ESTABLISHED TCP to the proxy.
+    Interactive cursor-agent CLI sessions and a leftover worker.lock do not count.
+    Avoid WMI — it can hang and freeze the Agent lamp.
     """
-    try:
-        pids = find_worker_pids(WORKER_NAME)
-    except Exception as e:  # noqa: BLE001
-        log(f"find_worker_pids error: {e}")
-        pids = []
-
-    if not pids:
-        if worker_lock_present() and proxy_ok:
-            return CheckResult(
-                True,
-                f"worker.lock present; Cursor via proxy OK (treating {WORKER_NAME} as usable)",
+    workers, others = find_worker_pids()
+    if not workers:
+        parts = [f"no worker process{f' --name {WORKER_NAME}' if WORKER_NAME else ''}"]
+        if others:
+            parts.append(f"cursor-agent pid {','.join(map(str, others))} not a worker")
+        lock_pid = _worker_lock_pid()
+        if (_cursor_agent_dir() / "worker.lock").exists():
+            parts.append(
+                f"worker.lock pid {lock_pid} not a live worker" if lock_pid else "worker.lock has no pid"
             )
-        return CheckResult(False, f"no worker process --name {WORKER_NAME}")
+        return CheckResult(False, "; ".join(parts))
 
-    pid_s = ",".join(str(p) for p in pids)
-    try:
-        has_tcp = worker_has_proxy_tcp(pids)
-    except Exception as e:  # noqa: BLE001
-        log(f"worker_has_proxy_tcp error: {e}")
-        has_tcp = False
-    if has_tcp:
-        return CheckResult(
-            True,
-            f"pid {pid_s} ({WORKER_NAME}) connected via {PROXY_HOST}:{PROXY_PORT}",
-        )
+    pid_s = ",".join(str(p) for p in workers)
+    names = ",".join(sorted({worker_name_of(process_cmdline(p) or "") for p in workers}))
     if proxy_ok:
+        return CheckResult(True, f"worker pid {pid_s} ({names}) running; Cursor via proxy OK")
+    if worker_has_proxy_tcp(workers):
         return CheckResult(
             True,
-            f"pid {pid_s} ({WORKER_NAME}) running; Cursor via proxy OK",
+            f"worker pid {pid_s} ({names}) connected via {PROXY_HOST}:{PROXY_PORT}",
         )
-    return CheckResult(
-        False,
-        f"pid {pid_s} ({WORKER_NAME}) running but proxy path down",
-    )
+    return CheckResult(False, f"worker pid {pid_s} ({names}) running but proxy path down")
 
 
 def write_state(
@@ -328,16 +480,19 @@ def check_tickets() -> CheckResult:
 
     hb: dict = {}
     hb_age: Optional[float] = None
-    if TICKET_HEARTBEAT_FILE.exists():
-        try:
-            hb = json.loads(TICKET_HEARTBEAT_FILE.read_text(encoding="utf-8"))
-            ts = float(hb.get("ts") or 0)
-            if ts > 0:
-                hb_age = time.time() - ts
-        except (OSError, json.JSONDecodeError, TypeError, ValueError):
-            hb = {}
+    if not TICKET_HEARTBEAT_FILE.exists():
+        return CheckResult(False, f"pid {pid} no heartbeat.json")
+    try:
+        hb = json.loads(TICKET_HEARTBEAT_FILE.read_text(encoding="utf-8"))
+        ts = float(hb.get("ts") or 0)
+        if ts > 0:
+            hb_age = time.time() - ts
+    except (OSError, json.JSONDecodeError, TypeError, ValueError, AttributeError):
+        hb = {}
+    if hb_age is None:
+        return CheckResult(False, f"pid {pid} heartbeat.json unreadable or without ts")
 
-    if hb_age is not None and hb_age > TICKET_HB_STALE_SEC:
+    if hb_age > TICKET_HB_STALE_SEC:
         return CheckResult(
             False,
             f"pid {pid} heartbeat stale {hb_age:.0f}s (>{TICKET_HB_STALE_SEC:.0f}s)",
@@ -364,7 +519,7 @@ def check_tickets() -> CheckResult:
     except (TypeError, ValueError):
         free_n = 0
     label = name or "tickets.mos.ru"
-    age_s = f", hb {hb_age:.0f}s" if hb_age is not None else " (no hb yet)"
+    age_s = f", hb {hb_age:.0f}s"
     # Amber only when there are actual free seats — sales open with free=0 stays green
     if free_n > 0:
         return CheckResult(
@@ -513,16 +668,118 @@ def speakers_cli(*args: str, timeout: float = 60.0) -> tuple[int, dict | str]:
 
 
 def meeting_is_recording() -> tuple[bool, dict]:
-    code, data = meeting_cli("status", timeout=20.0)
-    if code != 0 or not isinstance(data, dict):
+    """Same answer as `meeting.py status`, read from its current.json (no subprocess per poll)."""
+    try:
+        data = json.loads(MEETING_STATE_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False, {"status": "idle"}
+    except (OSError, json.JSONDecodeError):
         return False, {}
-    alive = bool(data.get("alive")) or (
-        data.get("status") == "recording" and bool(data.get("pid"))
-    )
-    # Prefer explicit alive from CLI
-    if "alive" in data:
-        alive = bool(data.get("alive"))
+    if not isinstance(data, dict):
+        return False, {}
+    try:
+        pid = int(data.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    alive = process_alive(pid)
+    data["alive"] = alive
+    data["status"] = "recording" if alive else data.get("status", "unknown")
     return alive, data
+
+
+def _postprocess_pid(session_dir: Path) -> int:
+    try:
+        return int((session_dir / POSTPROCESS_PID_NAME).read_text(encoding="utf-8").strip() or "0")
+    except (OSError, ValueError):
+        return 0
+
+
+def postprocess_alive(session_dir: Path) -> bool:
+    pid = _postprocess_pid(session_dir)
+    if not pid or not process_alive(pid):
+        return False
+    cmd = (process_cmdline(pid) or "").lower()
+    return "meeting.py" in cmd and "postprocess" in cmd
+
+
+def start_postprocess_detached(session_dir: Path) -> Optional[int]:
+    """Run `meeting.py postprocess` outside the widget so a widget exit/restart can't cut it off."""
+    if not MEETING_PY.exists():
+        log("postprocess: meeting.py not found")
+        return None
+    flags = 0
+    if sys.platform == "win32":
+        flags = (
+            0x00000008  # DETACHED_PROCESS
+            | subprocess.CREATE_NEW_PROCESS_GROUP
+        )
+    try:
+        with open(session_dir / "postprocess.log", "ab") as out:
+            proc = subprocess.Popen(
+                [
+                    _python(),
+                    str(MEETING_PY),
+                    "postprocess",
+                    "--session-dir",
+                    str(session_dir),
+                    "--model",
+                    "medium",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                creationflags=flags,
+                close_fds=True,
+            )
+        (session_dir / POSTPROCESS_PID_NAME).write_text(str(proc.pid), encoding="utf-8")
+    except OSError as e:
+        log(f"postprocess start failed: {e}")
+        return None
+    log(f"postprocess started pid={proc.pid} session={session_dir.name}")
+    return proc.pid
+
+
+def reconcile_postprocess() -> None:
+    """Pick up the final status of detached postprocess runs (also after a widget restart).
+
+    A finished run leaves pipeline_progress.json at done/error; if the process died
+    while the file still says running, record that as an error so the badge clears.
+    """
+    for d in _recent_session_dirs():
+        if not (d / POSTPROCESS_PID_NAME).exists() or postprocess_alive(d):
+            continue
+        pipe = d / "pipeline_progress.json"
+        status, phase = "", ""
+        try:
+            data = json.loads(pipe.read_text(encoding="utf-8"))
+            status = str(data.get("status") or "")
+            phase = str(data.get("phase") or "")
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        if status in ("", "running"):
+            status = "error"
+            try:
+                pipe.write_text(
+                    json.dumps(
+                        {
+                            **data,
+                            "status": "error",
+                            "phase": phase or "failed",
+                            "error": "postprocess exited without final status",
+                            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError as e:
+                log(f"postprocess reconcile write: {e}")
+        log(f"postprocess finished session={d.name} status={status} phase={phase}")
+        try:
+            (d / POSTPROCESS_PID_NAME).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _meeting_shared_root() -> Optional[Path]:
@@ -755,7 +1012,9 @@ def read_active_pipeline() -> Optional[dict]:
                 mtime = pipe.stat().st_mtime
                 data = json.loads(pipe.read_text(encoding="utf-8"))
                 status = str(data.get("status") or "")
-                if status == "running" and now - mtime <= PIPELINE_STALE_SEC:
+                if status == "running" and (
+                    now - mtime <= PIPELINE_STALE_SEC or postprocess_alive(d)
+                ):
                     label, kind = _label_from_pipeline(data)
                     color = {
                         "stt": STT_COLOR,
@@ -1126,9 +1385,17 @@ def stop_all_ui(*, keep: Optional[int] = None) -> list[int]:
             continue
         if pid == os.getpid():
             continue
-        if process_alive(pid):
-            _taskkill(pid)
-            killed.append(pid)
+        if not process_alive(pid):
+            continue
+        # A stale pid file can point at a reused PID: never kill anything but the widget.
+        if not is_status_lights_process(pid):
+            log(f"skip pid {pid}: not python(w).exe running status_lights.py")
+            if pid == file_pid:
+                print(f"ignored stale pid file: pid {pid} is not status-lights")
+                clear_pid()
+            continue
+        _taskkill(pid)
+        killed.append(pid)
     if keep is None:
         clear_pid()
     return killed
@@ -1229,7 +1496,10 @@ def run_ui() -> None:
         time.sleep(0.35)
 
     write_pid(os.getpid())
-    log(f"start pid={os.getpid()}")
+    log(
+        f"start pid={os.getpid()} proxy={PROXY_URL} https_interval={HTTPS_INTERVAL_SEC:.0f}s"
+        f" worker_name={WORKER_NAME or '*'}"
+    )
 
     root = tk.Tk()
     root.title("Status Lights")
@@ -1847,18 +2117,11 @@ def run_ui() -> None:
                     agent = check_agent(proxy.ok)
                 except Exception as e:  # noqa: BLE001
                     log(f"agent check error: {e}")
-                    with lock:
-                        prev = state["agent"]
-                    # Keep last green if proxy still OK — probe flake must not flip red.
-                    if prev.ok and proxy.ok:
-                        agent = CheckResult(True, f"kept previous OK after probe error: {e}")
-                    elif worker_lock_present() and proxy.ok:
-                        agent = CheckResult(
-                            True,
-                            "worker.lock + proxy OK after probe error",
-                        )
-                    else:
-                        agent = CheckResult(False, f"probe error: {e}")
+                    agent = CheckResult(False, f"probe error: {e}")
+                try:
+                    reconcile_postprocess()
+                except Exception as e:  # noqa: BLE001
+                    log(f"postprocess reconcile error: {e}")
                 try:
                     recording, mdata = meeting_is_recording()
                 except Exception as e:  # noqa: BLE001
@@ -1997,54 +2260,34 @@ def run_ui() -> None:
                 )
 
                 def post() -> None:
+                    # Seed pipeline file so poller keeps badge even if STT is fast
+                    seed = Path(session_dir) / "pipeline_progress.json"
                     try:
-                        # Seed pipeline file so poller keeps badge even if STT is fast
-                        seed = Path(session_dir) / "pipeline_progress.json"
-                        try:
-                            seed.write_text(
-                                json.dumps(
-                                    {
-                                        "status": "running",
-                                        "phase": "stt",
-                                        "worker": "plex-host",
-                                        "updated_at": time.strftime(
-                                            "%Y-%m-%dT%H:%M:%S"
-                                        ),
-                                    },
-                                    ensure_ascii=False,
-                                    indent=2,
-                                ),
-                                encoding="utf-8",
-                            )
-                        except OSError as e:
-                            log(f"pipeline seed: {e}")
-                        c_stop, d_stop = speakers_cli(
-                            "stop", "--session-dir", session_dir, timeout=8.0
-                        )
-                        log(f"speakers stop code={c_stop} data={d_stop!r}")
-                        root.after(
-                            0,
-                            lambda: set_pipeline_badge(
-                                "STT>plex", color=STT_COLOR, active=True
+                        seed.write_text(
+                            json.dumps(
+                                {
+                                    "status": "running",
+                                    "phase": "stt",
+                                    "worker": "plex-host",
+                                    "updated_at": time.strftime(
+                                        "%Y-%m-%dT%H:%M:%S"
+                                    ),
+                                },
+                                ensure_ascii=False,
+                                indent=2,
                             ),
+                            encoding="utf-8",
                         )
-                        c2, d2 = meeting_cli(
-                            "postprocess",
-                            "--session-dir",
-                            session_dir,
-                            "--model",
-                            "medium",
-                            timeout=7800.0,
-                        )
-                        log(f"meeting postprocess code={c2} data={d2!r}")
-                    finally:
-                        # Let poller clear badge from done/error files; force-hide if stuck
-                        def _finish_badge() -> None:
-                            pipe = read_active_pipeline()
-                            if not pipe:
-                                set_pipeline_badge("", active=False)
-
-                        root.after(0, _finish_badge)
+                    except OSError as e:
+                        log(f"pipeline seed: {e}")
+                    c_stop, d_stop = speakers_cli(
+                        "stop", "--session-dir", session_dir, timeout=8.0
+                    )
+                    log(f"speakers stop code={c_stop} data={d_stop!r}")
+                    # Detached: the poller picks up done/error from the session files,
+                    # also after the widget restarts (reconcile_postprocess).
+                    if start_postprocess_detached(Path(session_dir)) is None:
+                        root.after(0, lambda: set_pipeline_badge("", active=False))
 
                 threading.Thread(target=post, name="meeting-postprocess", daemon=True).start()
             else:
