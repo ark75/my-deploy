@@ -36,6 +36,7 @@ Each setting comes from an environment variable, else `config.json` next to the 
 | `STATUS_LIGHTS_PROXY_PORT` | `proxy_port` | `10809` |
 | `STATUS_LIGHTS_HTTPS_INTERVAL` | `https_interval` | `45` (seconds, clamped to 30–600) |
 | `STATUS_LIGHTS_WORKER_NAME` | `worker_name` | empty = any `agent worker start` process |
+| `STATUS_LIGHTS_TICKETS_URL` | `tickets_url` | `widget_url` from `%LOCALAPPDATA%\ticket-watch\config.json`, else `https://tickets.mos.ru/widget/wv2/?eventId=96298&agentId=museum171_nonmos` |
 | `STATUS_LIGHTS_PYTHON` | `python` | `%LOCALAPPDATA%\Programs\Python\Python312\python.exe` (runs meeting scripts) |
 | `STATUS_LIGHTS_PYTHONW` | — | `%LOCALAPPDATA%\Programs\Python\Python312\pythonw.exe` (used by `start-silent.vbs` / `status-lights.cmd` to start the widget) |
 
@@ -85,7 +86,7 @@ del "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\status-lights.vbs"
 
 `status` prints one round of checks without UI (exit 0 only if Proxy and Agent are green). `stop` kills only `python(w).exe` processes running `status_lights.py`; a PID file that points at anything else is ignored and removed.
 
-UI: drag with left mouse; right-click → Quit.
+UI: drag with left mouse; right-click → Quit. Click (without dragging) on the **Б** lamp opens the tickets page (`tickets_url`) in the default browser; the cursor turns into a hand over it.
 
 ## Proxy / worker helpers
 

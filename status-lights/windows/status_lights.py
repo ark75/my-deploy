@@ -9,7 +9,8 @@ Lights (polled every few seconds):
           proxy at most every HTTPS_INTERVAL_SEC
   Agent — a local `agent worker start` process is running and usable
           (.running/<pid> markers confirmed by command line; never WMI — it hangs)
-  Tickets (Б) — ticket-watch heartbeat (tickets.mos.ru → Telegram)
+  Tickets (Б) — ticket-watch heartbeat (tickets.mos.ru → Telegram); click opens
+          the tickets page in the default browser
 
 Settings: STATUS_LIGHTS_* env vars or config.json next to this script.
 
@@ -31,6 +32,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import webbrowser
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
@@ -134,6 +136,33 @@ TICKET_PID_FILE = TICKET_WATCH_DIR / "ticket-watch.pid"
 TICKET_HEARTBEAT_FILE = TICKET_WATCH_DIR / "heartbeat.json"
 TICKET_STATE_FILE = TICKET_WATCH_DIR / "state.json"
 TICKET_HB_STALE_SEC = 90.0  # heartbeat every ~30s while serve runs
+TICKET_CONFIG_FILE = TICKET_WATCH_DIR / "config.json"
+DEFAULT_TICKETS_URL = "https://tickets.mos.ru/widget/wv2/?eventId=96298&agentId=museum171_nonmos"
+CLICK_SLOP_PX = 4  # press→release movement below this is a click, not a drag
+
+
+def tickets_url() -> str:
+    """Page opened by a click on the Б lamp: env/config, else ticket-watch's widget_url."""
+    configured = _setting("tickets_url", "")
+    if configured:
+        return configured
+    try:
+        cfg = json.loads(TICKET_CONFIG_FILE.read_text(encoding="utf-8"))
+        url = str(cfg.get("widget_url") or "").strip() if isinstance(cfg, dict) else ""
+        if url.startswith(("https://", "http://")):
+            return url
+    except (OSError, json.JSONDecodeError):
+        pass
+    return DEFAULT_TICKETS_URL
+
+
+def open_tickets_page() -> None:
+    url = tickets_url()
+    log(f"open tickets page {url}")
+    try:
+        webbrowser.open(url)
+    except Exception as e:  # noqa: BLE001
+        log(f"open tickets page failed: {e}")
 
 # Win32: keep overlay above other windows (tk -topmost alone is not enough).
 HWND_TOPMOST = -1
@@ -2384,6 +2413,26 @@ def run_ui() -> None:
         bind_drag(w)
     for w in badge_widgets.values():
         bind_drag(w)
+
+    # Б lamp: still draggable; a press→release without movement opens the tickets page.
+    tickets_press = {"x": 0, "y": 0}
+
+    def on_tickets_press(event: tk.Event) -> None:
+        tickets_press["x"], tickets_press["y"] = event.x_root, event.y_root
+        start_drag(event)
+
+    def on_tickets_release(event: tk.Event) -> None:
+        moved = max(
+            abs(event.x_root - tickets_press["x"]), abs(event.y_root - tickets_press["y"])
+        )
+        end_drag(event)
+        if moved < CLICK_SLOP_PX:
+            threading.Thread(target=open_tickets_page, name="open-tickets", daemon=True).start()
+
+    for w in (tickets_c, tickets_lbl):
+        w.configure(cursor="hand2")
+        w.bind("<ButtonPress-1>", on_tickets_press)
+        w.bind("<ButtonRelease-1>", on_tickets_release)
 
     t = threading.Thread(target=poller, name="status-lights-poll", daemon=True)
     t.start()
