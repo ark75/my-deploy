@@ -1,0 +1,7 @@
+{
+  "proxy_host": "192.168.0.54",
+  "proxy_port": 10809,
+  "https_interval": 45,
+  "worker_name": "",
+  "python": "C:\\Users\\<you>\\AppData\\Local\\Programs\\Python\\Python312\\python.exe"
+}
